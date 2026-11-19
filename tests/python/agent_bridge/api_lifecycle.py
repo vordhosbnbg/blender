@@ -72,6 +72,43 @@ with tempfile.TemporaryDirectory(prefix='agent-lifecycle-') as temporary, ExitSt
     assert not archived_path.exists()
     assert not runtime._dispatch('artifacts.list', {'session_id': first['session_id']})
     bpy.agent_bridge.stop()
+    # A local opt-in reconnects in place and protects work in flight during a switch.
+    source_scene = bpy.context.window.scene
+    bpy.agent_bridge.start()
+    try:
+        bpy.agent_bridge.resume_workspace(workspace / "missing")
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("Invalid workspace was accepted")
+    assert bpy.agent_bridge.status()['running'] and not bpy.agent_bridge.status()['workspace_editing']
+    broken = workspace / 'broken-workspace'
+    broken.mkdir()
+    (broken / '.cache').touch()
+    try:
+        bpy.agent_bridge.resume_workspace(broken)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("Invalid storage root was accepted")
+    assert bpy.agent_bridge.status()['running'] and not bpy.agent_bridge.status()['workspace_editing']
+    assert bpy.ops.wm.agent_bridge_resume_workspace(workspace=str(workspace)) == {'FINISHED'}
+    editing = bpy.agent_bridge.status()
+    assert editing['workspace'] == str(workspace) and editing['workspace_editing']
+    assert 'script.execute' in runtime._dispatch('bridge.status', {})['capabilities']
+    assert bpy.agent_bridge.resume_workspace(workspace)['session_id'] == editing['session_id']
+    queued = bpy.agent_bridge.request('job.submit', {'operation_key': 'busy', 'operation': 'recipe.execute'})
+    try:
+        bpy.agent_bridge.resume_workspace(workspace.parent)
+    except RuntimeError as exc:
+        assert 'pending' in str(exc)
+    else:
+        raise AssertionError("Workspace switched over a queued job")
+    assert bpy.agent_bridge.status()['session_id'] == editing['session_id']
+    bpy.agent_bridge.request('job.cancel', {'job_id': queued['job_id']})
+    assert bpy.context.window.scene == source_scene and bpy.data.filepath == str(workspace / 'inspection.blend')
+    bpy.agent_bridge.stop()
+    assert bpy.agent_bridge.status()['last_edit_workspace'] == str(workspace)
     # A truncated final append keeps valid earlier summaries and cannot resume the edit.
     path = workspace / 'truncated.jsonl'
     prefix = {'cursor': 1, 'session_id': 'test', 'type': 'job.started',

@@ -79,12 +79,30 @@ class StartupTests(unittest.TestCase):
                     ready = json.loads((directory / 'ready.json').read_text())
                     self.assertTrue(ready['running'] and ready['panel_registered'])
                     with Client(ready['descriptor'], client_id='default-startup-test') as client:
-                        state = client.call('scene.inspect', {'context': {'scene': ready['scene'],
-                                                                         'view_layer': ready['view_layer']}})
+                        selector = {'scene': ready['scene'], 'view_layer': ready['view_layer']}
+                        state = client.call('scene.inspect', {'context': selector, 'fingerprint': True,
+                                                             'include_viewports': True})
                         self.assertEqual(state['session_id'], ready['session_id'])
-                    (directory / 'quit').touch()
+                        view = state['viewports'][0]
+                        job = client.call('job.submit', {
+                            'operation_key': 'artist-view', 'operation': 'capture.render', 'execution_mode': 'live',
+                            'session_id': state['session_id'], 'scene_epoch': state['scene_epoch'],
+                            'expected_revision': state['revision'], 'expected_fingerprint': state['fingerprint'],
+                            'context': selector, 'parameters': {'source': 'viewport', 'viewport': view['viewport']}})
+                        captured = client.wait(job['job_id'])
+                        self.assertEqual(captured['state'], 'succeeded', captured)
+                        record, = captured['outcome']['result']['artifacts']
+                        meta = record['metadata']
+                        self.assertEqual((meta['width'], meta['height']), (view['width'], view['height']))
+                        self.assertEqual(meta['viewport'], view['viewport'])
+                        pick = client.call('capture.pick', {'artifact_id': record['artifact_id'], 'x': 0, 'y': 0})
+                        self.assertAlmostEqual(sum(v*v for v in pick['world_ray']['direction']), 1, places=5)
+                    (directory / 'quit').write_text(view['viewport'])
                     process.wait(timeout=20)
                     self.assertEqual(process.returncode, 0)
+                    expected = json.loads((directory / 'viewport-ray.json').read_text())
+                    for actual, reference in zip(pick['world_ray']['direction'], expected, strict=True):
+                        self.assertAlmostEqual(actual, reference, places=4)
                     self.assertFalse(Path(ready['descriptor']).exists())
                     print('DEFAULT_GUI_ADDONS', len(ready['enabled_addons']))
                 finally:

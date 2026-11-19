@@ -5,7 +5,9 @@
 """Persistent standard-library client. Can be used outside Blender without importing bpy."""
 
 import json
+import os
 import socket
+import stat
 import struct
 import time
 from pathlib import Path
@@ -16,22 +18,62 @@ MAX_FRAME = 8 * 1024 * 1024
 class BridgeError(RuntimeError):
     def __init__(self, error):
         self.error = error
-        super().__init__(error.get("message", str(error)))
+        message = error.get("message", str(error))
+        data = error.get("data", {})
+        if data.get("kind") == "IDEMPOTENCY_CONFLICT" and "job_id" in data:
+            changed = ", ".join(data["differing_fields"])
+            if data.get("fields_truncated"):
+                changed += ", …"
+            message += f" (original job {data['job_id']} is {data['state']}, changed fields: {changed})"
+        super().__init__(message)
 
 
 class Client:
-    def __init__(self, descriptor, *, client_id="local-cli", timeout=30):
+    @classmethod
+    def for_pid(cls, pid, *, client_id="local-cli", timeout=30):
+        """Reconnect to a particular running Blender, including after its bridge restarts."""
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("A positive Blender process ID is required")
+        uid = os.getuid()
+        for directory in Path("/tmp").glob("blender-agent-*"):
+            path = directory / "session.json"
+            try:
+                parent = directory.lstat()
+                if parent.st_uid != uid or not stat.S_ISDIR(parent.st_mode) or parent.st_mode & 0o077:
+                    continue
+                info = path.lstat()
+                if info.st_uid != uid or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                    continue
+                record = json.loads(path.read_text())
+                if (not isinstance(record, dict) or record.get("pid") != pid or
+                        record.get("endpoint") != str(directory / "bridge.sock")):
+                    continue
+                return cls(path, client_id=client_id, timeout=timeout, _peer_pid=pid)
+            except (FileNotFoundError, ConnectionRefusedError, ProcessLookupError, json.JSONDecodeError):
+                continue  # A stopped service or a descriptor still being written.
+        raise ConnectionError(f"No running Blender agent bridge for PID {pid}")
+
+    def __init__(self, descriptor, *, client_id="local-cli", timeout=30, _peer_pid=None):
         self.descriptor = json.loads(Path(descriptor).read_text())
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.socket.settimeout(timeout)
-        self.socket.connect(self.descriptor["endpoint"])
-        self.sequence = 0
-        self.sent_bytes = 0
-        self.received_bytes = 0
-        self._recipe_descriptions = {}
-        self.hello = self.call("bridge.hello", {
-            "token": self.descriptor["token"], "client_id": client_id, "protocol_major": 1,
-        })
+        try:
+            self.socket.settimeout(timeout)
+            self.socket.connect(self.descriptor["endpoint"])
+            if _peer_pid is not None:
+                peer, uid, _ = struct.unpack("3i", self.socket.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+                if (peer, uid) != (_peer_pid, os.getuid()):
+                    raise ProcessLookupError("Session endpoint does not belong to the selected Blender")
+            self.sequence = 0
+            self.sent_bytes = 0
+            self.received_bytes = 0
+            self._recipe_descriptions = {}
+            self.hello = self.call("bridge.hello", {
+                "token": self.descriptor["token"], "client_id": client_id, "protocol_major": 1,
+            })
+        except BaseException:
+            self.socket.close()
+            raise
 
     def _read_exact(self, length):
         result = bytearray()
@@ -60,6 +102,10 @@ class Client:
         if "error" in result:
             raise BridgeError(result["error"])
         return result["result"]
+
+    def recover_job(self, operation_key, *, session_id):
+        """Read the original outcome after a lost reply, using the same client identity."""
+        return self.call("job.lookup", {"operation_key": operation_key, "session_id": session_id})
 
     def wait(self, job_id, *, timeout=120, interval=0.02):
         deadline = time.monotonic() + timeout
@@ -109,14 +155,17 @@ def main():
     import argparse
     import sys
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--session', type=Path, required=True, help='Private session.json descriptor')
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--session', type=Path, help='Private session.json descriptor')
+    target.add_argument('--pid', type=int, help='Reconnect to this running Blender process')
     parser.add_argument('--params', type=Path, help='JSON parameter file, or - for stdin')
     parser.add_argument('--client-id', default='local-cli')
     parser.add_argument('--wait', action='store_true', help='Wait for a submitted job')
     parser.add_argument('method')
     args = parser.parse_args()
     params = json.loads(sys.stdin.read() if str(args.params) == '-' else args.params.read_text()) if args.params else {}
-    with Client(args.session, client_id=args.client_id) as client:
+    connect = Client.for_pid if args.pid is not None else Client
+    with connect(args.pid if args.pid is not None else args.session, client_id=args.client_id) as client:
         result = client.call(args.method, params)
         if args.wait:
             result = client.wait(result['job_id'])

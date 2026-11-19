@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import stat
 import struct
@@ -135,11 +136,22 @@ class ProtocolTests(unittest.TestCase):
 
     def test_03_retry_reconnect_does_not_duplicate_geometry(self):
         params = self.submission(parameters={"offset": 2.5})
-        accepted = self.client.call("job.submit", params)
+        initial_total = self.inspect()["total"]
+        with Client.for_pid(self.process.pid, client_id="protocol-suite") as lost:
+            packet = json.dumps({"jsonrpc": "2.0", "id": 71, "method": "job.submit", "params": params}).encode()
+            lost.socket.sendall(struct.pack("!I", len(packet)) + packet)
+            self.assertTrue(select.select([lost.socket], [], [], 5)[0])
+            # Disconnect with the acceptance reply unread. The client only retained its operation key.
+        accepted = self.client.recover_job(params["operation_key"], session_id=params["session_id"])
         finished = self.client.wait(accepted["job_id"])
         self.assertEqual(finished["state"], "succeeded", finished)
         before = self.inspect()["total"]
-        with Client(self.descriptor, client_id="protocol-suite") as reconnected:
+        self.assertEqual(before, initial_total + 1)
+        with Client.for_pid(self.process.pid, client_id="protocol-suite") as reconnected:
+            recovered = reconnected.recover_job(params["operation_key"], session_id=params["session_id"])
+            self.assertEqual(recovered["job_id"], finished["job_id"])
+            self.assertEqual(recovered["state"], finished["state"])
+            self.assertEqual(recovered["outcome"], finished["outcome"])
             repeated = reconnected.call("job.submit", params)
             self.assertEqual(repeated["job_id"], accepted["job_id"])
             reordered = dict(reversed(params.items()))
@@ -147,8 +159,19 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(reconnected.call('job.submit', reordered)['job_id'], accepted['job_id'])
         self.assertEqual(self.inspect()["total"], before)
         with self.assertRaises(BridgeError) as caught:
-            self.client.call("job.submit", {**params, "parameters": {"offset": 3}})
-        self.assertEqual(caught.exception.error["data"]["kind"], "IDEMPOTENCY_CONFLICT")
+            self.client.call("job.submit", {**params, "parameters": {"offset": 3}, "expected_revision": -1})
+        data = caught.exception.error["data"]
+        self.assertEqual(data, {"kind": "IDEMPOTENCY_CONFLICT", "job_id": finished["job_id"],
+                                "session_id": params["session_id"], "state": "succeeded",
+                                "differing_fields": ["expected_revision", "parameters"]})
+        with Client.for_pid(self.process.pid, client_id="other-client") as other:
+            with self.assertRaises(BridgeError) as missing:
+                other.recover_job(params["operation_key"], session_id=params["session_id"])
+            self.assertEqual(missing.exception.error["data"]["kind"], "UNKNOWN_JOB")
+        with self.assertRaises(BridgeError) as stale:
+            self.client.recover_job(params["operation_key"], session_id="previous-session")
+        self.assertEqual(stale.exception.error["data"]["kind"], "STALE_SESSION")
+        self.assertEqual(self.inspect()["total"], before)
 
     def test_04_stale_revision_fails_before_mutation(self):
         params = self.submission()

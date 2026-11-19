@@ -22,8 +22,18 @@ status.update({'scene': bpy.context.scene.name, 'view_layer': bpy.context.view_l
 def finish():
     if not (directory / 'quit').exists():
         return .02
-    assert addons == sorted(bpy.context.preferences.addons.keys())
-    bpy.ops.wm.quit_blender()
+    from bpy_extras.view3d_utils import region_2d_to_vector_3d
+    from bl_agent.scene_capture import _regions
+    try:
+        assert addons == sorted(bpy.context.preferences.addons.keys())
+        target = (directory / 'quit').read_text()
+        key, window, area, region = next(item for item in _regions(
+            bpy.context.scene, bpy.context.view_layer, status['session_id']) if item[0] == target)
+        with bpy.context.temp_override(window=window, area=area, region=region):
+            direction = region_2d_to_vector_3d(region, bpy.context.region_data, (.5, region.height - .5))
+        (directory / 'viewport-ray.json').write_text(json.dumps(list(direction)))
+    finally:
+        bpy.ops.wm.quit_blender()
     return None
 
 

@@ -82,6 +82,9 @@ def _check_material_profile(objects, indexed):
 
 
 def render(context, params, provenance):
+    if params.get("source", "construction") != "construction":
+        from . import scene_capture
+        return scene_capture.render(context, params, provenance)
     views = params.get("views", ["front", "oblique", "underside"])
     directions = {"front": (0, -1, 0), "rear": (0, 1, 0), "left": (-1, 0, 0),
                   "right": (1, 0, 0), "oblique": (1.3, -1.8, 1.15), "underside": (1, -1, -1)}

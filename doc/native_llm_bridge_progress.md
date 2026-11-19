@@ -26,26 +26,45 @@ does not restart a stopped service. Start remains available in operator search/t
 Private workers explicitly pass `--disable-agent-bridge` and expose no extra listener. Background
 process lifetime is unchanged: a batch command still exits normally when its work finishes.
 
-In-process configuration and recipe registration use `bpy.agent_bridge`. For a trusted project:
-
-```python
-import bpy
-bpy.agent_bridge.stop()  # Stop the automatically started service before changing its workspace.
-bpy.agent_bridge.start(workspace="/absolute/project/path", allow_scripts=False)
-print(bpy.agent_bridge.status()["descriptor"])
-```
-
-The descriptor is private and contains credentials; do not copy it into reports or project files.
-The public status contains its path, not the token. Standard-library client example:
+To continue work in an open editor, reconnect to its Linux PID. The standard-library client
+checks the private session descriptor and verifies the server PID and UID on the Unix socket.
 
 ```sh
-PYTHONPATH=scripts/modules python3 -m bl_agent.client \
-  --session /tmp/blender-agent-EXAMPLE/session.json bridge.status
+PYTHONPATH=scripts/modules python3 -m bl_agent.client --pid "$blender_pid" bridge.status
 ```
+
+The **Agent** sidebar shows the PID, workspace and whether trusted script editing is enabled. Use
+**Resume Workspace Editing** to choose a script directory. Blender remembers the last editing
+directory for this process. Choosing it again keeps the existing editing session. Switching
+policy or directory starts a new bridge session in the same window once queued, active and
+unapplied work is clear. The file and viewport stay open. The equivalent in-process action is
+`bpy.agent_bridge.resume_workspace("/absolute/project/path")`. The local operator grants script
+execution. Remote clients can inspect `workspace` and `workspace_editing` through `bridge.status`.
+Closing a client connection leaves the bridge available for later revisions.
+
+`--session /absolute/path/to/session.json` also selects a session. The descriptor contains
+credentials and belongs in the private runtime directory.
 
 `--params parameters.json --wait job.submit` submits a job and waits for its result. Inspection and
 operations use explicit scene/view-layer context. Mutations require the session, scene epoch,
 revision and geometry fingerprint returned by `scene.inspect` with `fingerprint: true`.
+
+If a submit reply is lost, reconnect with the same client ID and look up the original operation
+key in its bridge session. This reads the job even if Blender is still executing it.
+
+```python
+from bl_agent.client import Client
+
+with Client.for_pid(blender_pid, client_id=original_client_id) as client:
+    job = client.recover_job(operation_key, session_id=original_session_id)
+    print(job["job_id"], job["state"], job.get("outcome"))
+```
+
+An identical retry returns the existing job. A changed retry returns `IDEMPOTENCY_CONFLICT`
+with the original job ID, session, current state and differing top-level request fields.
+The response lists up to 32 names. Lookup survives client disconnects within the original
+service session. After a service restart, retained journal summaries are available through
+`history.sessions` and `history.job`.
 
 ## Implemented paths
 
@@ -79,7 +98,7 @@ The supported schema subset is object/array/string/boolean/number/integer types,
 required, additionalProperties=false, enum, numeric min/max and array item/count constraints.
 Other JSON Schema vocabulary has no promised semantics.
 
-Scene operations require Object mode, no active render and no modal operator in any window.
+Live edits require Object mode. Viewport snapshots can capture other editing modes. Both return `BUSY` during an active render or modal operator.
 Recursive dispatch/start/stop from an executing recipe is rejected. The GUI timer defers its own
 cleanup if a blocking operator processes nested events. Stopping drains outgoing replies for at
 most 250 ms; a non-reading client cannot keep the service alive indefinitely.
@@ -104,6 +123,27 @@ Material capture uses temporary evaluated mesh proxies and preserves UVs, attrib
 color/properties and material-slot overrides. It rejects linked Object Info Random, indexed
 Object Info Object Index, particle information and instancer-dependent attributes/UVs. These
 proxies and construction lights are not a universal beauty-render equivalence guarantee.
+
+For review, submit a live `capture.render` job using one of these `parameters` objects.
+
+| Source | Parameters | Output |
+| --- | --- | --- |
+| Artist viewport | `{"source":"viewport","viewport":"<handle>"}` | Current 3D region pixels at their native size, including visible overlays. |
+| Scene camera | `{"source":"camera","camera":"Review Camera","resolution":1024}` | PNG from the named perspective or orthographic camera, using scene lighting, materials and render engine. |
+
+Request `include_viewports: true` in `scene.inspect` to list current viewport handles for the
+selected scene and view layer. With a single matching region the handle is optional. A GUI
+is required for viewport captures. Camera resolution sets the longest image dimension and
+preserves the scene aspect ratio. Camera rendering uses a temporary linked scene, bypasses the
+sequencer and compositor, and writes to the capture job's artifact directory. As with other
+Blender renders, the Render Result can update.
+
+Both PNGs carry row-major view, projection and combined matrices, image dimensions and frame.
+Pass the artifact ID and integer top-left `x`, `y` to `capture.pick` for the captured world ray.
+Add `intersect_scene: true` to return the first hit on the current evaluated view-layer geometry
+within the clip range, including its object, position and normal. A miss returns `scene_hit: null`.
+An intervening scene edit can require a fresh capture for intersection. The original ray remains
+available. Overlays and render-only effects can cover the underlying geometry.
 
 Default storage limits, configurable through `bpy.agent_bridge.start(storage_limits=...)`, are
 256 MiB per file, 512 MiB per job, 2 GiB per session and 8 GiB per workspace. Admission counts
@@ -203,6 +243,11 @@ storage tests cover reservations, aggregate limits, private indices, cross-sessi
 modified files and release races. Three transport-pressure tests cover the client limit, a slow
 reader exceeding the output budget, and bounded stop with unread output. `journal_capacity.py`
 fills an 8 KiB journal and verifies explicit exhaustion and complete retained records.
+`scene_camera.py` checks the named camera's world lighting, pixel ray and surface hit against
+known scene geometry. It also checks source settings and rejects stale picks and headless viewport
+requests. The GUI startup test compares an actual viewport artifact's ray with Blender's viewport
+utility for the same pixel.
+
 `capture_diagnostics.py` actually renders nested/rotated/mirrored instances, checks normal/depth
 against an independent BVH and rejects identity-dependent material capture. These are supported-path
 tests, not proof of arbitrary Blender graph transactions.

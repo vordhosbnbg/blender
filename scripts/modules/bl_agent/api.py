@@ -5,6 +5,9 @@
 """Public in-process API; transport and job ownership live in the compiled service."""
 
 
+_last_edit_workspace = None
+
+
 def start(*, workspace=None, allow_scripts=False, storage_limits=None):
     from _bpy import agent_bridge as native
     native.ensure_main_thread()
@@ -16,6 +19,9 @@ def start(*, workspace=None, allow_scripts=False, storage_limits=None):
     except Exception:
         native.stop()
         raise
+    if workspace and allow_scripts:
+        global _last_edit_workspace
+        _last_edit_workspace = str(runtime._workspace)
     return status()
 
 
@@ -27,7 +33,37 @@ def stop():
 def status():
     import json
     from _bpy import agent_bridge as native
-    return json.loads(native.info_json())
+    from . import runtime
+    info = json.loads(native.info_json())
+    return {**info, **runtime.workspace_status(info),
+            'last_edit_workspace': _last_edit_workspace}
+
+
+def resume_workspace(workspace):
+    """Local UI action: enable the selected script directory in this Blender process."""
+    from pathlib import Path
+    from _bpy import agent_bridge as native
+    from . import runtime
+    native.ensure_main_thread()
+    if not workspace:
+        raise ValueError("Choose the workspace directory that contains your editing scripts")
+    path = Path(workspace).resolve(strict=True)
+    if not path.is_dir():
+        raise ValueError("Workspace must be a directory")
+    current = status()
+    limits = runtime._storage_limits
+    if current['running']:
+        if current['workspace'] == str(path) and current['workspace_editing']:
+            return current
+        previous = dict(workspace=runtime._workspace, allow_scripts=runtime._allow_scripts, storage_limits=limits)
+        native.stop_if_idle()
+        try:
+            return start(workspace=path, allow_scripts=True, storage_limits=limits)
+        except Exception:
+            # Restore the previous service policy if the new workspace cannot initialize storage.
+            start(**previous)
+            raise
+    return start(workspace=path, allow_scripts=True, storage_limits=limits)
 
 
 def poll():

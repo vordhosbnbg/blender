@@ -120,6 +120,13 @@ def collect(context, directory, definitions, table, metadata):
 def pick(params):
     records = artifacts.list_records()
     record = next((record for record in records if record['artifact_id'] == params.get('artifact_id')), None)
+    if record and record['metadata'].get('role') == 'scene_view':
+        from . import scene_capture
+        metadata = record['metadata']
+        result = scene_capture.pixel_ray(metadata, params.get('x'), params.get('y'))
+        if params.get('intersect_scene'):
+            result['scene_hit'] = scene_capture.scene_hit(metadata, result['world_ray'])
+        return result
     if record is None or record['metadata'].get('role') != 'object_id' or record['metadata'].get('representation') != 'raw':
         raise ValueError('Pick requires a retained raw object-ID capture artifact')
     metadata = record['metadata']

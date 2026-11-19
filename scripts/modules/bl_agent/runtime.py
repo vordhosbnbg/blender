@@ -70,6 +70,11 @@ class OperationError(RuntimeError):
         super().__init__(message)
 
 
+def workspace_status(info):
+    return {"pid": os.getpid(), "workspace": str(_workspace) if _workspace else None,
+            "workspace_editing": bool(_workspace and _allow_scripts and info["running"])}
+
+
 def _info():
     return json.loads(native.info_json())
 
@@ -364,7 +369,7 @@ def _scene_context(scene, view_layer):
                 window.view_layer = previous[1]
 
 
-def _preconditions(params, allowed_modes=("live",)):
+def _preconditions(params, allowed_modes=("live",), *, viewport_capture=False):
     scene, view_layer = _context(params)
     view_layer.update()
     _sync()
@@ -374,7 +379,7 @@ def _preconditions(params, allowed_modes=("live",)):
         raise OperationError("REVISION_CONFLICT", f"Expected current revision {_revision}")
     if params.get("expected_fingerprint") != _fingerprint(scene.objects):
         raise OperationError("REVISION_CONFLICT", "Geometry/transform read-set fingerprint changed or missing")
-    if bpy.context.mode != 'OBJECT' or bpy.app.is_job_running('RENDER'):
+    if (not viewport_capture and bpy.context.mode != 'OBJECT') or bpy.app.is_job_running('RENDER'):
         raise OperationError("BUSY", "Live editing requires Object mode and no active render")
     if any(window.modal_operators for window in bpy.context.window_manager.windows):
         raise OperationError('BUSY', 'Finish the active modal operator before a scene operation')
@@ -485,25 +490,30 @@ def _inspect(params):
         result.update({'instances': instances, 'instance_total': count,
                        'instance_next_offset': instance_offset + limit if instance_offset + limit < count else None,
                        'evaluation_mode': view_layer.depsgraph.mode})
+    if params.get('include_viewports'):
+        from . import scene_capture
+        result['viewports'] = scene_capture.viewports(scene, view_layer, _info()['session_id'])
     return result
 
 
 def _dispatch(method, params):
     if method in {"bridge.hello", "bridge.status"}:
         _sync()
-        return {**_info(), "protocol_major": 1, "protocol_minor": 0,
+        info = _info()
+        return {**info, **workspace_status(info), "protocol_major": 1, "protocol_minor": 0,
                 "bridge_version": "0.1.0-dev",
                 "scene_epoch": _epoch, "revision": _revision,
                 "blender_version": bpy.app.version_string, "build_hash": bpy.app.build_hash.decode(),
                 "file": bpy.data.filepath, "scene": bpy.context.scene.name,
                 "view_layer": bpy.context.view_layer.name,
                 "capabilities": ["scene.inspect", "scene.changes", "recipes.list", "recipes.describe",
-                                 "job.submit", "job.status", "job.wait", "job.list", "job.cancel", "recipe.execute", "bridge.stop",
+                                 "job.submit", "job.status", "job.lookup", "job.wait", "job.list", "job.cancel", "recipe.execute", "bridge.stop",
                                  "capture.render", "artifacts.list", "artifacts.read",
-                                 "capture.pick",
+                                 "capture.pick", "capture.camera",
                                  "storage.stats", "storage.prune",
                                  "worker_candidate", "job.apply", "job.discard", "checkpoint.restore",
                                  "events.poll", "history.sessions", "history.job"] +
+                                (["capture.viewport"] if not bpy.app.background else []) +
                                 (["script.execute"] if _allow_scripts else [])}
     if method == "scene.inspect":
         return _inspect(params)
@@ -532,12 +542,15 @@ def _dispatch(method, params):
         return artifacts.read(params["artifact_id"], params.get("offset", 0), params.get("limit", 1024 * 1024))
     if method == "capture.render":
         from . import capture
-        _preconditions(params)
+        options = params.get("parameters", {})
+        _preconditions(params, viewport_capture=options.get("source") == "viewport")
         scene, view_layer = _context(params)
         context = JobContext(params, scene, view_layer)
         provenance = {"session_id": _info()["session_id"], "scene_epoch": _epoch, "revision": _revision,
                       "frame": scene.frame_current, "build_hash": bpy.app.build_hash.decode()}
-        return {"artifacts": capture.render(context, params.get("parameters", {}), provenance)}
+        if options.get("source") in ("viewport", "camera"):
+            provenance["fingerprint"] = params["expected_fingerprint"]
+        return {"artifacts": capture.render(context, options, provenance)}
     if method == 'capture.pick':
         from . import capture_data
         return capture_data.pick(params)

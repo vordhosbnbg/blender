@@ -4,6 +4,8 @@
 
 """Built-in controls for WITH_AGENT_BRIDGE builds; no extension is involved."""
 
+from pathlib import Path
+
 import bpy
 from bpy.types import Operator, Panel
 from bpy.props import StringProperty
@@ -27,6 +29,31 @@ class WM_OT_agent_bridge_start(Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         self.report({'INFO'}, "Agent session: " + info['descriptor'])
+        return {'FINISHED'}
+
+
+class WM_OT_agent_bridge_resume_workspace(Operator):
+    bl_idname = "wm.agent_bridge_resume_workspace"
+    bl_label = "Resume Workspace Editing"
+    bl_description = "Allow local bridge clients to run scripts from the selected trusted folder in this Blender window"
+
+    workspace: StringProperty(name="Editing Workspace", subtype='DIR_PATH', options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        status = bpy.agent_bridge.status()
+        self.workspace = status.get('last_edit_workspace') or status.get('workspace') or ""
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        self.layout.prop(self, "workspace")
+        self.layout.label(text="Allow bridge clients to execute Python from this folder.")
+
+    def execute(self, context):
+        try:
+            bpy.agent_bridge.resume_workspace(bpy.path.abspath(self.workspace) if self.workspace else "")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
         return {'FINISHED'}
 
 
@@ -115,6 +142,15 @@ class VIEW3D_PT_agent_bridge(Panel):
     def draw(self, context):
         layout = self.layout
         status = bpy.agent_bridge.status()
+        layout.label(text=f"Blender PID {status['pid']}")
+        workspace = status.get('workspace') or status.get('last_edit_workspace')
+        if workspace:
+            layout.label(text=Path(workspace).name or workspace, icon='FILE_FOLDER')
+        if status.get('workspace_editing'):
+            layout.label(text="Workspace script editing enabled", icon='CHECKMARK')
+        else:
+            layout.label(text="Workspace script editing disabled")
+            layout.operator('wm.agent_bridge_resume_workspace')
         if status['running']:
             layout.operator('wm.agent_bridge_stop')
             layout.label(text=f"Clients: {status['clients']}  Jobs: {status['jobs']}")
@@ -152,5 +188,5 @@ class VIEW3D_PT_agent_bridge(Panel):
             layout.operator('wm.agent_bridge_start')
 
 
-classes = (WM_OT_agent_bridge_start, WM_OT_agent_bridge_stop, WM_OT_agent_bridge_job_control,
+classes = (WM_OT_agent_bridge_start, WM_OT_agent_bridge_resume_workspace, WM_OT_agent_bridge_stop, WM_OT_agent_bridge_job_control,
            WM_OT_agent_bridge_view_artifact, WM_OT_agent_bridge_restore, VIEW3D_PT_agent_bridge)

@@ -143,6 +143,19 @@ PyObject *py_stop(PyObject * /*self*/, PyObject * /*args*/)
   Py_RETURN_NONE;
 }
 
+PyObject *py_stop_if_idle(PyObject *self, PyObject *args)
+{
+  if (!main_thread_check()) {
+    return nullptr;
+  }
+  if (dispatching || !agent_bridge::prepare_idle_stop()) {
+    PyErr_SetString(PyExc_RuntimeError,
+                    "Finish or discard pending bridge work before switching workspaces");
+    return nullptr;
+  }
+  return py_stop(self, args);
+}
+
 PyObject *py_info(PyObject * /*self*/, PyObject * /*args*/)
 {
   return PyUnicode_FromString(agent_bridge::info_json().c_str());
@@ -258,6 +271,10 @@ PyObject *py_release_result(PyObject * /*self*/, PyObject *args)
 
 PyMethodDef methods[] = {
     {"start", py_start, METH_NOARGS, "Start the native transport (main thread only)."},
+    {"stop_if_idle",
+     py_stop_if_idle,
+     METH_NOARGS,
+     "Stop for a local workspace switch only if idle."},
     {"stop", py_stop, METH_NOARGS, "Stop and join the native transport."},
     {"info_json", py_info, METH_NOARGS, "Return native service metadata without credentials."},
     {"update_metadata",

@@ -143,7 +143,11 @@ Dict response(const Json &id, Json result)
   return out;
 }
 
-Dict error(const Json &id, const int code, const char *kind, const std::string &message)
+Dict error(const Json &id,
+           const int code,
+           const char *kind,
+           const std::string &message,
+           Dict data = nullptr)
 {
   auto out = std::make_shared<DictionaryValue>();
   out->append_str("jsonrpc", "2.0");
@@ -151,7 +155,11 @@ Dict error(const Json &id, const int code, const char *kind, const std::string &
   auto detail = out->append_dict("error");
   detail->append_int("code", code);
   detail->append_str("message", message);
-  detail->append_dict("data")->append_str("kind", kind);
+  if (!data) {
+    data = std::make_shared<DictionaryValue>();
+  }
+  data->append_str("kind", kind);
+  detail->append("data", std::move(data));
   return out;
 }
 
@@ -550,6 +558,30 @@ class Service {
       send(client, *response(id, cached));
       return;
     }
+    if (method == "job.lookup") {
+      if (!params || string_field(*params, "session_id") != session) {
+        send(client,
+             *error(id, -32602, "STALE_SESSION", "Lookup requires the original session ID"));
+        return;
+      }
+      const std::string key = string_field(*params, "operation_key");
+      if (key.empty() || key.size() > 256) {
+        send(client, *error(id, -32602, "INVALID_PARAMS", "A valid operation_key is required"));
+        return;
+      }
+      const auto found = keys.find(std::to_string(client.identity.size()) + ":" + client.identity +
+                                   key);
+      if (found == keys.end()) {
+        send(client,
+             *error(id, -32602, "UNKNOWN_JOB", "No job with this client and operation key"));
+        return;
+      }
+      send(client,
+           *response(id,
+                     job_status(jobs.at(found->second),
+                                params->lookup_bool("include_result").value_or(true))));
+      return;
+    }
     if (method == "job.status" || method == "job.cancel") {
       const std::string job_id = params ? string_field(*params, "job_id") : "";
       auto found = jobs.find(job_id);
@@ -704,12 +736,40 @@ class Service {
       const auto previous = keys.find(key);
       if (previous != keys.end()) {
         const Job &job = jobs.at(previous->second);
-        send(client,
-             job.payload == canonical ? *response(id, job_status(job)) :
-                                        *error(id,
-                                               -32602,
-                                               "IDEMPOTENCY_CONFLICT",
-                                               "Operation key already used for different inputs"));
+        if (job.payload == canonical) {
+          send(client, *response(id, job_status(job)));
+        }
+        else {
+          auto data = std::make_shared<DictionaryValue>();
+          data->append_str("job_id", job.id);
+          data->append_str("session_id", session);
+          data->append_str("state", job.state);
+          auto changed = data->append_array("differing_fields");
+          const Json original = parse(job.payload);
+          std::map<std::string, std::pair<Json, Json>> fields;
+          for (const auto &[name, value] : original->as_dictionary_value()->elements()) {
+            fields[name].first = value;
+          }
+          for (const auto &[name, value] : params->elements()) {
+            fields[name].second = value;
+          }
+          for (const auto &[name, values] : fields) {
+            const auto &[a, b] = values;
+            if (!a || !b || encode(*a) != encode(*canonical_value(b))) {
+              if (changed->elements().size() == 32) {
+                data->append_bool("fields_truncated", true);
+                break;
+              }
+              changed->append_str(bounded_utf8(name, 128));
+            }
+          }
+          send(client,
+               *error(id,
+                      -32602,
+                      "IDEMPOTENCY_CONFLICT",
+                      "Operation key already used for different inputs",
+                      data));
+        }
         return;
       }
       if (jobs.size() >= max_jobs) {
@@ -930,6 +990,22 @@ bool start(std::string &r_error)
   close(fd);
   service.running = true;
   service.thread = std::thread([] { service.io_loop(); });
+  return true;
+}
+
+bool prepare_idle_stop()
+{
+  std::lock_guard lock(service.mutex);
+  if (!service.running || !service.pending.empty() || service.stop_when_flushed) {
+    return false;
+  }
+  for (const auto &[id, job] : service.jobs) {
+    if (service.job_active(job) || job.state == "ready") {
+      return false;
+    }
+  }
+  service.stop_when_flushed = true;
+  service.stop_deadline = Clock::now() + std::chrono::milliseconds(250);
   return true;
 }
 
@@ -1183,9 +1259,9 @@ std::string request_json(const std::string &request)
   Json value = parse(request);
   const DictionaryValue *dict = value ? value->as_dictionary_value() : nullptr;
   const std::string method = dict ? string_field(*dict, "method") : "";
-  if (method != "job.submit" && method != "job.status" && method != "job.cancel" &&
-      method != "job.apply" && method != "job.discard" && method != "job.list" &&
-      method != "events.poll")
+  if (method != "job.submit" && method != "job.status" && method != "job.lookup" &&
+      method != "job.cancel" && method != "job.apply" && method != "job.discard" &&
+      method != "job.list" && method != "events.poll")
   {
     return encode(*error(dict ? field(*dict, "id") : std::make_shared<NullValue>(),
                          -32601,

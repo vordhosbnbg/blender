@@ -15,6 +15,8 @@ using Dispatch = std::function<std::string(const std::string &request)>;
 
 bool start(std::string &r_error);
 void stop();
+/** Close mutation admission atomically before a local workspace switch. */
+bool prepare_idle_stop();
 bool is_running();
 std::string info_json();
 void update_metadata(const std::string &json);
